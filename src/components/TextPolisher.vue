@@ -1,5 +1,5 @@
 <script setup>
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 
 const inputText = ref('')
 const outputText = ref('')
@@ -19,9 +19,26 @@ const segmentMode = ref('symbol') // 'symbol' | 'fixed'
 const symbolList = ref('。！？；\n')
 const fixedSize = ref(200)
 const batchProgress = ref({ total: 0, done: 0 })
+const concurrentLimit = ref(3)
+const rpmLimit = ref(500)
+const tpmLimit = ref(2000000)
+const usageEvents = ref([]) // {ts, tokens}
+const rateWindowMs = 60 * 1000
 
 const DEFAULT_MODEL = 'Pro/zai-org/GLM-4.7'
 const DEFAULT_PROMPT = '你是一个有用的助手，专门用来修改和优化用户提供的文本。请保留原意，改进表述。'
+
+const currentRpm = computed(() => {
+  const now = Date.now()
+  return usageEvents.value.filter(item => now - item.ts <= rateWindowMs).length
+})
+
+const currentTpm = computed(() => {
+  const now = Date.now()
+  return usageEvents.value
+    .filter(item => now - item.ts <= rateWindowMs)
+    .reduce((sum, item) => sum + item.tokens, 0)
+})
 
 onMounted(() => {
   const cachedApiKey = localStorage.getItem('api_key')
@@ -71,7 +88,9 @@ const segmentText = () => {
     let idx = 0
     for (let i = 0; i < text.length; i += size) {
       const chunk = text.slice(i, i + size)
-      segments.value.push({ text: chunk, index: idx++, optimizedText: '' })
+      if (chunk.trim().length > 0) {
+        segments.value.push({ text: chunk, index: idx++, optimizedText: '' })
+      }
     }
   } else {
     // 按符号分割，同时保留分隔符
@@ -82,11 +101,15 @@ const segmentText = () => {
       const ch = text[i]
       buffer += ch
       if (seps.includes(ch)) {
-        segments.value.push({ text: buffer, index: idx++, optimizedText: '' })
+        if (buffer.trim().length > 0) {
+          segments.value.push({ text: buffer, index: idx++, optimizedText: '' })
+        }
         buffer = ''
       }
     }
-    if (buffer) segments.value.push({ text: buffer, index: idx++, optimizedText: '' })
+    if (buffer.trim().length > 0) {
+      segments.value.push({ text: buffer, index: idx++, optimizedText: '' })
+    }
   }
 }
 
@@ -146,6 +169,17 @@ const buildDiff = (original, modified) => {
   return merged
 }
 
+const rebuildOutput = () => {
+  let reconstructed = ''
+  for (const s of segments.value) {
+    reconstructed += (s.optimizedText && s.optimizedText.length > 0) ? s.optimizedText : s.text
+  }
+  outputText.value = reconstructed
+  if (outputText.value) {
+    diffResult.value = buildDiff(inputText.value, outputText.value)
+  }
+}
+
 // 单个段落调用API
 const callAPIForSegment = async (text) => {
   const resp = await fetch('https://api.siliconflow.cn/v1/chat/completions', {
@@ -165,7 +199,10 @@ const callAPIForSegment = async (text) => {
 
   const data = await resp.json()
   if (!resp.ok) throw new Error(data?.error?.message || `API 错误: ${resp.status}`)
-  return data?.choices?.[0]?.message?.content || ''
+  return {
+    content: data?.choices?.[0]?.message?.content || '',
+    totalTokens: data?.usage?.total_tokens || 0,
+  }
 }
 
 // 批量优化所选分段
@@ -184,27 +221,44 @@ const optimizeSelected = async () => {
   error.value = ''
   batchProgress.value = { total: sel.length, done: 0 }
 
-  try {
-    for (let k = 0; k < sel.length; k++) {
-      const idx = sel[k]
+  const recordUsage = (tokens) => {
+    if (!tokens) return
+    usageEvents.value.push({ ts: Date.now(), tokens })
+  }
+
+  const limit = Math.max(1, Number(concurrentLimit.value) || 1)
+  let cursor = 0
+  let done = 0
+
+  const worker = async () => {
+    while (cursor < sel.length) {
+      const idx = sel[cursor]
+      cursor += 1
       const seg = segments.value.find(s => s.index === idx)
-      if (!seg) continue
+      if (!seg) {
+        done += 1
+        batchProgress.value.done = done
+        continue
+      }
+
       try {
-        const optimized = await callAPIForSegment(seg.text)
-        seg.optimizedText = optimized
+        const result = await callAPIForSegment(seg.text)
+        seg.optimizedText = result.content
+        recordUsage(result.totalTokens)
       } catch (e) {
         seg.optimizedText = seg.text
       }
-      batchProgress.value.done = k + 1
-    }
 
-    // 合并回最终输出：用 optimizedText 替换原 segments
-    let reconstructed = ''
-    for (const s of segments.value) {
-      reconstructed += (s.optimizedText && s.optimizedText.length > 0) ? s.optimizedText : s.text
+      done += 1
+      batchProgress.value.done = done
+      rebuildOutput()
     }
-    outputText.value = reconstructed
-    diffResult.value = buildDiff(inputText.value, outputText.value)
+  }
+
+  try {
+    await Promise.all(Array.from({ length: Math.min(limit, sel.length) }, worker))
+
+    rebuildOutput()
     successMessage.value = '批量优化完成'
     window.setTimeout(() => { successMessage.value = '' }, 2000)
   } catch (err) {
@@ -248,6 +302,28 @@ const toggleSelection = (index, checked) => {
   if (checked) next.add(index)
   else next.delete(index)
   selected.value = next
+}
+
+const copySegment = async (text) => {
+  if (!text) return
+  await navigator.clipboard.writeText(text)
+  successMessage.value = '已复制该段'
+  window.setTimeout(() => {
+    successMessage.value = ''
+  }, 1200)
+}
+
+const modalVisible = ref(false)
+const modalSegment = ref(null)
+
+const openSegmentModal = (seg) => {
+  modalSegment.value = seg
+  modalVisible.value = true
+}
+
+const closeSegmentModal = () => {
+  modalVisible.value = false
+  modalSegment.value = null
 }
 </script>
 
@@ -297,6 +373,21 @@ const toggleSelection = (index, checked) => {
         <input v-model="fixedSize" type="number" class="input-field" />
       </div>
 
+      <div class="setting-item">
+        <label>并发请求数</label>
+        <input v-model="concurrentLimit" type="number" min="1" class="input-field" />
+      </div>
+
+      <div class="setting-item">
+        <label>RPM 上限（requests/min）</label>
+        <input v-model="rpmLimit" type="number" min="1" class="input-field" />
+      </div>
+
+      <div class="setting-item">
+        <label>TPM 上限（tokens/min）</label>
+        <input v-model="tpmLimit" type="number" min="1" class="input-field" />
+      </div>
+
       <div class="button-group">
         <button class="btn btn-primary" @click="saveSettings">保存设置</button>
         <button class="btn btn-secondary" @click="segmentText">生成分段</button>
@@ -319,6 +410,10 @@ const toggleSelection = (index, checked) => {
 
       <section class="section">
         <h2>分段列表（勾选要优化的分段）</h2>
+        <div style="margin-bottom:10px;display:flex;gap:12px;flex-wrap:wrap">
+          <div>当前 RPM：{{ currentRpm }} / 上限 {{ rpmLimit }}</div>
+          <div>当前 TPM：{{ currentTpm }} / 上限 {{ tpmLimit }}</div>
+        </div>
         <div style="margin-bottom:8px;display:flex;gap:8px">
           <button class="btn btn-primary" @click.prevent="selectAllSegments">全选</button>
           <button class="btn btn-secondary" @click.prevent="clearSelection">取消选择</button>
@@ -329,10 +424,11 @@ const toggleSelection = (index, checked) => {
           <div v-if="segments.length===0">尚未生成分段，请先在输入区点击“分段”。</div>
           <div v-for="seg in segments" :key="seg.index" style="margin-bottom:8px;padding:8px;border-radius:8px;background:#fff;display:flex;gap:8px;align-items:flex-start">
             <input type="checkbox" :checked="selected.has(seg.index)" @change="(e)=> toggleSelection(seg.index, e.target.checked)" />
-            <div style="flex:1">
+            <div style="flex:1;cursor:pointer" @click="openSegmentModal(seg)">
               <div style="font-size:13px;color:#374151;margin-bottom:6px">段 {{ seg.index + 1 }}</div>
-              <div style="font-size:14px;color:#111827;white-space:pre-wrap">{{ seg.optimizedText && seg.optimizedText.length>0 ? seg.optimizedText : seg.text }}</div>
+              <div style="font-size:14px;color:#111827;white-space:pre-wrap">{{ seg.text }}</div>
             </div>
+            <button class="btn btn-primary" @click="copySegment(seg.optimizedText && seg.optimizedText.length>0 ? seg.optimizedText : seg.text)">复制</button>
           </div>
         </div>
 
@@ -340,9 +436,14 @@ const toggleSelection = (index, checked) => {
       </section>
 
       <section v-if="outputText" class="section">
-        <h2>对比展示</h2>
+        <h2>对比展示（点击即可复制）</h2>
         <div class="diff-view">
-          <span v-for="(item, index) in diffResult" :key="index" :class="`diff-${item.type}`">{{ item.text }}</span>
+          <span
+            v-for="(item, index) in diffResult"
+            :key="index"
+            :class="[`diff-${item.type}`, 'diff-copy']"
+            @click="copySegment(item.text)"
+          >{{ item.text }}</span>
         </div>
       </section>
 
@@ -353,6 +454,25 @@ const toggleSelection = (index, checked) => {
           <button class="btn btn-primary" @click="copyOutput">复制结果</button>
         </div>
       </section>
+    </div>
+
+    <div v-if="modalVisible" class="modal-backdrop" @click="closeSegmentModal">
+      <div class="modal" @click.stop>
+        <div class="modal-header">
+          <div>段 {{ (modalSegment?.index ?? 0) + 1 }} 详情</div>
+          <button class="btn btn-secondary" @click="closeSegmentModal">关闭</button>
+        </div>
+        <div class="modal-body">
+          <div class="modal-block">
+            <div class="modal-title">优化前</div>
+            <div class="modal-content">{{ modalSegment?.text || '' }}</div>
+          </div>
+          <div class="modal-block">
+            <div class="modal-title">优化后</div>
+            <div class="modal-content">{{ modalSegment?.optimizedText || '' }}</div>
+          </div>
+        </div>
+      </div>
     </div>
   </div>
 </template>
@@ -543,6 +663,62 @@ const toggleSelection = (index, checked) => {
   padding: 2px 6px;
   border-radius: 6px;
   text-decoration: line-through;
+}
+
+.diff-copy {
+  cursor: pointer;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  z-index: 50;
+}
+
+.modal {
+  background: #ffffff;
+  border-radius: 16px;
+  width: min(900px, 96vw);
+  max-height: 80vh;
+  overflow: auto;
+  box-shadow: 0 20px 60px rgba(15, 23, 42, 0.2);
+}
+
+.modal-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 16px 20px;
+  border-bottom: 1px solid #e5e7eb;
+  font-weight: 700;
+}
+
+.modal-body {
+  padding: 16px 20px 20px;
+  display: grid;
+  gap: 16px;
+}
+
+.modal-block {
+  background: #f8fafc;
+  border-radius: 12px;
+  padding: 12px 14px;
+}
+
+.modal-title {
+  font-size: 13px;
+  color: #6b7280;
+  margin-bottom: 8px;
+}
+
+.modal-content {
+  white-space: pre-wrap;
+  color: #111827;
 }
 
 @media (max-width: 1024px) {
