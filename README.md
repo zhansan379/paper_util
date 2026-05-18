@@ -1,38 +1,26 @@
-# study_paper
-
-This template should help get you started developing with Vue 3 in Vite.
-
-## Recommended IDE Setup
-
-[VS Code](https://code.visualstudio.com/) + [Vue (Official)](https://marketplace.visualstudio.com/items?itemName=Vue.volar) (and disable Vetur).
-
-## Recommended Browser Setup
-
-- Chromium-based browsers (Chrome, Edge, Brave, etc.):
-  - [Vue.js devtools](https://chromewebstore.google.com/detail/vuejs-devtools/nhdogjmejiglipccpnnnanhbledajbpd)
-  - [Turn on Custom Object Formatter in Chrome DevTools](http://bit.ly/object-formatters)
-- Firefox:
-  - [Vue.js devtools](https://addons.mozilla.org/en-US/firefox/addon/vue-js-devtools/)
-  - [Turn on Custom Object Formatter in Firefox DevTools](https://fxdx.dev/firefox-devtools-custom-object-formatters/)
-
-## Customize configuration
-
-See [Vite Configuration Reference](https://vite.dev/config/).
-
-## Project Setup
+## 项目安装配置
 
 ```sh
 npm install
-```
-
-### Compile and Hot-Reload for Development
-
-```sh
 npm run dev
 ```
 
-### Compile and Minify for Production
 
-```sh
-npm run build
-```
+## 切分对比存在的问题
+
+* **原文切分** ：通常基于标点符号（如句号、逗号）或固定字符数进行机械切割，形成的文本块大小相对规整。
+* **AI改写切分** ：AI在生成内容时，为了追求表达的流畅性或逻辑的紧凑性，往往会重组语序，导致生成的句子长短不一。这种“意合”式的切分与原文的“形合”切分在物理边界上无法重合。
+
+最终显示效果如下，显示内容对比错乱：
+
+![1779080231129](image/README/1779080231129.png)
+
+## 解决方案
+
+### 1.通过提示词保证原本内容与优化内容对应
+
+> 你是一个文本润色助手。 请在不改变原文段落数量、句子顺序和整体结构的前提下，对用户文本进行润色优化。 要求： 1. 尽量保持每段对应每段，不要合并或拆分段落。 2. 尽量保持句子数量接近原文。 3. 不要大幅重组语序，不要扩写太多。 4. 只输出优化后的文本，不要额外解释。
+
+### 2.切分后每一段单独优化对比
+
+![1779089228143](image/README/1779089228143.png)
